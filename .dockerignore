@@ -3,5 +3,5 @@ dist
 .git
 .env
 .env.*
-.manus-logs
-*.manus-starter-*
+!.env.example
+*.zip

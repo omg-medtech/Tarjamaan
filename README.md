@@ -1,37 +1,65 @@
-# Tarjamaan — مترجم الفيديو العربي
+# ترجمان — مترجم الفيديو العربي
 
-React / Express / tRPC / Drizzle starter, adapted from the Sandbox web-db-user template.
+أداة ويب لترجمة الفيديو أو الصوت إلى العربية: تفريغ الكلام، ترجمة، تصدير ترجمة (SRT / VTT / TXT)، حرق الترجمة داخل الفيديو، ودبلجة صوتية عربية اختيارية.
 
-- `pnpm dev`: development server; honors `PORT` (default 3000).
-- `pnpm build` / `pnpm start`: build and serve `dist/index.js` and `dist/public/`.
-- `pnpm db:migrate`: apply checked-in migrations. `pnpm db:push`: generate and apply new schema changes.
-- `pnpm check` / `pnpm test`: types and application tests.
+React + Express + FFmpeg. بتشتغل مع أي API متوافق مع OpenAI، ومفيش اعتماد على أي منصة استضافة معيّنة.
 
-Start with the Webdev skill's default-template guide. Platform login, storage, payments and service contracts live in its shared references; read the relevant capability before extending its helper.
+## المميزات
 
-`server/_core/publicConfig.ts` exposes only named public runtime values. Private keys stay server-side. The platform serves managed `/manus-storage/` assets; the application does not register a second proxy.
+- فيديو أو صوت من **ملف مرفوع** أو **رابط** (YouTube / TikTok العام عبر `yt-dlp`، وروابط http/https مباشرة).
+- تفريغ ← ترجمة عربية ← ملفات ترجمة `SRT` و`VTT` و`TXT`.
+- **حرق الترجمة** داخل الفيديو (خطوط: DejaVu Sans / Noto Sans Arabic / Liberation Sans).
+- **دبلجة صوتية عربية**: كل جملة تتولّد صوتيًا وتتحط عند توقيتها الأصلي، مع ضغط/مدّ الزمن ليناسب الجملة، وخلط الصوت الأصلي بمستوى قابل للضبط.
+- ملفات الإخراج بتتمسح بعد 30 دقيقة.
 
-Platform configuration is readable and editable through `webdev.config`. Default settings are initial values, not enforced constraints. The agent may modify the files, commands and configuration or follow the flexible guide for another stack.
+## المتطلبات
 
-## AI Arabic voice dubbing (added)
+- Node.js 22 وpnpm 10
+- FFmpeg (للدبلجة وحرق الترجمة واستخراج الصوت)
+- `yt-dlp` (لروابط YouTube / TikTok فقط)
+- مفتاح API متوافق مع OpenAI
 
-The video processing screen includes the optional **دبلجة صوتية عربية للفيديو** feature. Recent improvements:
+## التشغيل المحلي
 
-- Speech is synthesized per translated segment and placed at each segment's transcription start timestamp (rather than concatenating all narration into one continuous track).
-- Per-speaker voice selections are exposed for speaker 1 and speaker 2; transcript speaker tags (`speaker_id` / `speaker`) are consumed when the transcription provider returns them.
-- `tts-1-hd` is selectable for improved audio quality, alongside `tts-1`.
-- Original audio is mixed beneath the generated Arabic voice with an adjustable volume to retain ambience/music/SFX. As the source vocal is not stem-separated, original dialogue may remain audible quietly under the dub.
-- Result links use `/api/download-video/:id`; output MP4 is kept for 30 minutes and served through Express `res.download`.
+```bash
+pnpm install
+cp .env.example .env      # ثم ضع OPENAI_API_KEY
+pnpm dev                  # http://localhost:3000
+```
 
-**Important service limitations:** real speaker diarization requires the configured transcription gateway to return speaker IDs. If it does not, segments default to `speaker_1`, so the speaker-two voice selection will not be activated automatically. Segment placement follows transcript start timestamps, but the generated sentence duration is not time-stretched to exactly fit each original segment. True background music/SFX isolation from dialogue requires a vocal-separation/stem service, which is not implemented in this code-only update. The API gateway must support `POST /v1/audio/speech` and both `tts-1` and `tts-1-hd` voices (`nova`, `alloy`, `echo`, `fable`, `onyx`, `shimmer`). Runtime API calls and deployment cannot be verified without deployment credentials. FFmpeg is required (installed in the Docker image).
+للإنتاج: `pnpm build && pnpm start`. أو بـDocker (الصورة فيها FFmpeg وyt-dlp والخطوط):
 
+```bash
+docker build -t tarjamaan .
+docker run -p 3000:3000 --env-file .env tarjamaan
+```
 
-## Advanced AI dubbing pipeline (provider configuration)
+## متغيرات البيئة
 
-The dubbing processor supports pluggable services for accurate multi-speaker and stem processing. Configure these server-side environment variables (never expose API keys in the browser):
+| المتغير | مطلوب | الوصف |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | نعم | مفتاح الـAPI (تفريغ + ترجمة + TTS) |
+| `OPENAI_BASE_URL` | لا | عنوان الـAPI **شامل `/v1`**. الافتراضي `https://api.openai.com/v1` |
+| `TRANSCRIPTION_MODEL` | لا | الافتراضي `whisper-1` (لازم يرجّع `verbose_json` بـsegments) |
+| `TRANSLATION_MODEL` | لا | الافتراضي `gpt-4o-mini` |
+| `PORT` | لا | الافتراضي `3000` |
+| `AUDIO_DIARIZATION_URL` / `_API_KEY` | لا | خدمة تمييز المتحدثين (انظر أسفل) |
+| `AUDIO_SEPARATION_URL` / `_API_KEY` | لا | خدمة فصل الموسيقى عن الحوار |
+| `AUDIO_ALIGNMENT_URL` / `_API_KEY` | لا | خدمة تحسين توقيت الجمل |
 
-- `AUDIO_DIARIZATION_URL` / `AUDIO_DIARIZATION_API_KEY`: optional multipart POST service accepting `file` and returning JSON `{ "segments": [{ "start": 0.0, "end": 1.2, "text": "...", "speaker_id": "speaker_1" }] }`. This response is used as the transcript and supplies speaker labels/timestamps.
-- `AUDIO_SEPARATION_URL` / `AUDIO_SEPARATION_API_KEY`: optional multipart POST service accepting `file` and returning JSON with `background_audio` (base64 audio, `data:audio/...` URL, or HTTPS URL) or `instrumental`/`background_url`. This stem should contain music and SFX without original dialogue. The generated Arabic voices are mixed over this stem.
-- `AUDIO_ALIGNMENT_URL` / `AUDIO_ALIGNMENT_API_KEY`: optional JSON POST service accepting `{ "segments": [{ "start", "end", "text", "speaker_id" }] }` and returning `{ "segments": [{ "i", "start", "end" }] }` to refine segment timing.
+نماذج الصوت المتاحة في الواجهة: `tts-1` و`tts-1-hd` و`gpt-4o-mini-tts` (الوحيد اللي بيدعم «أسلوب الأداء»).
 
-The local FFmpeg stage probes generated speech duration, applies chained `atempo` time stretching, trims/pads each clip to the source segment window, delays it to the timestamp, and mixes it to an AAC track in an MP4. If a separation service is not configured, the fallback lowers and mixes the original audio track; original dialogue may remain audible under the Arabic dub. Speaker differentiation likewise requires either diarization labels from transcription or the configured diarization service.
+## الخدمات الاختيارية للصوت
+
+كلها endpoints خارجية بتحددها بنفسك، ومفيش حاجة منها مضمّنة في الريبو:
+
+- **Diarization** — `POST` multipart بحقل `file`، ويرجّع `{ "segments": [{ "start", "end", "text", "speaker_id" }] }`. بدونها كل الكلام بيتحسب `speaker_1`، فصوت المتحدث الثاني ما بيتفعّلش.
+- **Separation** — `POST` multipart بحقل `file`، ويرجّع `background_audio` (base64 أو `data:` URL أو HTTPS URL) أو `instrumental` / `background_url`. بدونها الصوت الأصلي بيتخفض بس وممكن الحوار الأصلي يفضل مسموع تحت الدبلجة.
+- **Alignment** — `POST` JSON `{ "segments": [...] }` ويرجّع `{ "segments": [{ "i", "start", "end" }] }`.
+
+## حدود معروفة
+
+- الصوت المستخرج لازم يكون أقل من 25 ميجابايت بعد التحويل لـmp3 (تقريبًا ساعة واحدة) بسبب حد خدمات التفريغ.
+- مفيش تسجيل دخول ولا حد للاستخدام: لو هتنشره على الإنترنت حطّه خلف مصادقة أو rate limit، لأن أي زائر هيستهلك رصيد الـAPI.
+- الملف المرفوع بيتحمّل كله في الذاكرة ومفيش حد أقصى لحجمه حاليًا.
+- مفيش اختبارات تلقائية بعد.

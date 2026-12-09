@@ -1,16 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import { createServer } from "http";
-import { join } from "path";
 import Busboy from "busboy";
-import { createExpressMiddleware } from "@trpc/server/adapters/express";
-import { registerOAuthRoutes } from "./oauth";
-import { publicPlatformScript } from "./publicConfig";
-import { appRouter } from "../routers";
-import { createContext } from "./context";
-import { getVideoDownload, processVideo } from "../videoProcessor";
+import { getVideoDownload, processVideo } from "./videoProcessor";
 import { serveStatic, setupVite } from "./vite";
-
 
 type UploadState = {
   bytes: Buffer[];
@@ -24,10 +17,6 @@ async function startServer() {
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ limit: "1mb", extended: true }));
   app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
-  app.get("/manus-routes.json", (_req, res) => res.sendFile(join(process.cwd(), "public/manus-routes.json")));
-  app.get("/api/platform/config.js", (_req, res) => {
-    res.set("Cache-Control", "no-store").type("application/javascript").send(publicPlatformScript());
-  });
   app.get("/api/download-video/:id", (req, res) => {
     const download = getVideoDownload(req.params.id);
     if (!download) return res.status(404).json({ error: "ملف الفيديو انتهت صلاحيته. شغّل المعالجة من جديد." });
@@ -35,7 +24,6 @@ async function startServer() {
       if (error && !res.headersSent) res.status(404).json({ error: "تعذر تنزيل الفيديو الناتج." });
     });
   });
-  registerOAuthRoutes(app);
 
   app.post("/api/process-video", async (req, res) => {
     try {
@@ -48,7 +36,7 @@ async function startServer() {
           voiceDub: req.body?.voiceDub === true,
           ttsVoice: typeof req.body?.ttsVoice === "string" ? req.body.ttsVoice : undefined,
           speakerVoices: req.body?.speakerVoices && typeof req.body.speakerVoices === "object" ? req.body.speakerVoices : undefined,
-          ttsModel: req.body?.ttsModel === "tts-1-hd" ? "tts-1-hd" : "tts-1",
+          ttsModel: typeof req.body?.ttsModel === "string" ? req.body.ttsModel : undefined,
           preserveOriginalAudio: req.body?.preserveOriginalAudio !== false,
           originalAudioVolume: Number(req.body?.originalAudioVolume ?? 0.22),
           voiceStyle: typeof req.body?.voiceStyle === "string" ? req.body.voiceStyle : undefined,
@@ -98,7 +86,7 @@ async function startServer() {
             voiceDub: fields.voiceDub === "true",
             ttsVoice: fields.ttsVoice,
             speakerVoices: { speaker_1: fields.speakerVoice1 || fields.ttsVoice || "nova", speaker_2: fields.speakerVoice2 || "onyx", speaker_3: fields.speakerVoice3 || "echo", speaker_4: fields.speakerVoice4 || "shimmer" },
-            ttsModel: fields.ttsModel === "tts-1-hd" ? "tts-1-hd" : "tts-1",
+            ttsModel: fields.ttsModel,
             preserveOriginalAudio: fields.preserveOriginalAudio !== "false",
             originalAudioVolume: Number(fields.originalAudioVolume || 0.22),
             voiceStyle: fields.voiceStyle || undefined,
@@ -119,13 +107,6 @@ async function startServer() {
     }
   });
 
-  app.use(
-    "/api/trpc",
-    createExpressMiddleware({
-      router: appRouter,
-      createContext,
-    })
-  );
   if (process.env.NODE_ENV === "development") {
     await setupVite(app, server);
   } else {

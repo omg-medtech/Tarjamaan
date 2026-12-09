@@ -48,7 +48,7 @@ export type ProcessVideoInput = {
   voiceDub?: boolean;
   ttsVoice?: string;
   speakerVoices?: Record<string, string>;
-  ttsModel?: "tts-1" | "tts-1-hd";
+  ttsModel?: string;
   preserveOriginalAudio?: boolean;
   originalAudioVolume?: number;
   voiceStyle?: string;
@@ -85,6 +85,23 @@ export function getVideoDownload(id: string) {
 
 function env(name: string) {
   return process.env[name] || "";
+}
+
+// Any OpenAI-compatible API works (OpenAI, Groq, Azure gateways, local servers).
+// OPENAI_BASE_URL must include the version prefix, e.g. https://api.openai.com/v1
+function aiConfig(missingMessage: string) {
+  const apiKey = env("OPENAI_API_KEY");
+  if (!apiKey) throw new Error(missingMessage);
+  const baseUrl = (env("OPENAI_BASE_URL") || "https://api.openai.com/v1").replace(/\/$/, "");
+  return { baseUrl, apiKey };
+}
+
+const OPENAI_AUDIO_LIMIT_BYTES = 25 * 1024 * 1024;
+const SUPPORTED_TTS_MODELS = new Set(["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]);
+type TtsModel = "tts-1" | "tts-1-hd" | "gpt-4o-mini-tts";
+
+function normalizeTtsModel(model?: string): TtsModel {
+  return model && SUPPORTED_TTS_MODELS.has(model) ? (model as TtsModel) : "tts-1";
 }
 
 async function requestJson(url: string, init: RequestInit) {
@@ -348,20 +365,40 @@ async function alignTranslatedSegments(segments: TranslatedSegment[]): Promise<T
   return segments.map((s, i) => { const r = byIndex.get(i); return r && Number.isFinite(r.start) && Number.isFinite(r.end) && Number(r.end) > Number(r.start) ? { ...s, start: Number(r.start), end: Number(r.end) } : s; });
 }
 
+// Speech APIs cap uploads (25 MB for OpenAI), so send a small mono mp3 instead of the whole video.
+async function extractAudioForTranscription(source: SourceInput): Promise<SourceInput> {
+  const folder = await mkdtemp(join(tmpdir(), "tarjamaan-audio-"));
+  try {
+    const inputPath = join(folder, "input.bin");
+    const outputPath = join(folder, "speech.mp3");
+    await writeFile(inputPath, source.bytes);
+    await runFfmpeg(
+      ["-y", "-i", inputPath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", outputPath],
+      "تعذر استخراج الصوت من الملف.",
+    );
+    const bytes = await readFile(outputPath);
+    if (bytes.byteLength > OPENAI_AUDIO_LIMIT_BYTES) {
+      throw new Error("الصوت أطول من الحد المسموح للتفريغ (25 ميجابايت). قسّم الفيديو لأجزاء أقصر.");
+    }
+    return { ...source, bytes, mimeType: "audio/mpeg", fileName: "speech.mp3" };
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
 async function transcribe(source: SourceInput, language?: string): Promise<TranscriptionResponse> {
   const diarizedSegments = await diarizeSource(source, language);
   if (diarizedSegments) return { segments: diarizedSegments, text: diarizedSegments.map(s => s.text).join(" "), language, duration: Math.max(...diarizedSegments.map(s => s.end)) };
-  const apiUrl = env("MANUS_API_URL");
-  const apiKey = env("MANUS_API_KEY");
-  if (!apiUrl || !apiKey) throw new Error("خدمة التفريغ مش مفعّلة على الخادم حاليًا.");
+  const { baseUrl, apiKey } = aiConfig("خدمة التفريغ مش مفعّلة: ضبط OPENAI_API_KEY على الخادم.");
+  const audio = await extractAudioForTranscription(source);
 
   const form = new FormData();
-  form.append("file", new Blob([source.bytes.buffer as ArrayBuffer], { type: source.mimeType }), source.fileName);
-  form.append("model", "scribe_v2");
+  form.append("file", new Blob([audio.bytes.buffer as ArrayBuffer], { type: audio.mimeType }), audio.fileName);
+  form.append("model", env("TRANSCRIPTION_MODEL") || "whisper-1");
   form.append("response_format", "verbose_json");
   if (language && language !== "auto") form.append("language", language);
 
-  const result = await requestJson(`${apiUrl.replace(/\/$/, "")}/v1/audio/transcriptions`, {
+  const result = await requestJson(`${baseUrl}/audio/transcriptions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}` },
     body: form,
@@ -385,9 +422,7 @@ function extractJsonArray(content: string): Array<{ i: number; text: string }> {
 }
 
 async function translateSegments(segments: TranscriptSegment[]): Promise<TranslatedSegment[]> {
-  const apiUrl = env("MANUS_API_URL");
-  const apiKey = env("MANUS_API_KEY");
-  if (!apiUrl || !apiKey) throw new Error("خدمة الترجمة مش مفعّلة على الخادم حاليًا.");
+  const { baseUrl, apiKey } = aiConfig("خدمة الترجمة مش مفعّلة: ضبط OPENAI_API_KEY على الخادم.");
   const output: TranslatedSegment[] = [];
   const chunkSize = 35;
 
@@ -399,10 +434,11 @@ async function translateSegments(segments: TranscriptSegment[]): Promise<Transla
       "لا تدمج العناصر ولا تضف شرحًا.",
       JSON.stringify(chunk.map((segment, index) => ({ i: offset + index, text: segment.text }))),
     ].join("\n");
-    const result = await requestJson(`${apiUrl.replace(/\/$/, "")}/v1/chat/completions`, {
+    const result = await requestJson(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
+        model: env("TRANSLATION_MODEL") || "gpt-4o-mini",
         messages: [
           { role: "system", content: "أنت مترجم دقيق. أخرج JSON المطلوب فقط." },
           { role: "user", content: prompt },
@@ -457,7 +493,7 @@ function toAssColor(hexColor: string) {
   return `&H00${rgb.slice(4, 6)}${rgb.slice(2, 4)}${rgb.slice(0, 2)}&`;
 }
 
-function runFfmpeg(args: string[]) {
+function runFfmpeg(args: string[], failureMessage = "تعذر حرق الترجمة داخل الفيديو.") {
   return new Promise<void>((resolve, reject) => {
     const child = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
@@ -465,7 +501,7 @@ function runFfmpeg(args: string[]) {
     child.on("error", error => reject(error));
     child.on("close", code => {
       if (code === 0) return resolve();
-      reject(new Error(`تعذر حرق الترجمة داخل الفيديو. ${stderr.slice(-500)}`));
+      reject(new Error(`${failureMessage} ${stderr.slice(-500)}`));
     });
   });
 }
@@ -510,17 +546,15 @@ async function burnSubtitles(source: SourceInput, segments: TranslatedSegment[],
 
 const SUPPORTED_TTS_VOICES = new Set(["alloy", "echo", "fable", "onyx", "nova", "shimmer"]);
 
-async function synthesizeSpeech(text: string, voice: string, model: "tts-1" | "tts-1-hd" = "tts-1", voiceStyle = ""): Promise<Buffer> {
-  const apiUrl = env("MANUS_API_URL");
-  const apiKey = env("MANUS_API_KEY");
-  if (!apiUrl || !apiKey) throw new Error("خدمة الدبلجة الصوتية مش مفعّلة على الخادم حاليًا.");
+async function synthesizeSpeech(text: string, voice: string, model: TtsModel = "tts-1", voiceStyle = ""): Promise<Buffer> {
+  const { baseUrl, apiKey } = aiConfig("خدمة الدبلجة الصوتية مش مفعّلة: ضبط OPENAI_API_KEY على الخادم.");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${apiUrl.replace(/\/$/, "")}/v1/audio/speech`, {
+    const response = await fetch(`${baseUrl}/audio/speech`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model, voice, input: text, response_format: "mp3", ...(voiceStyle ? { instructions: voiceStyle } : {}) }),
+      body: JSON.stringify({ model, voice, input: text, response_format: "mp3", ...(voiceStyle && model === "gpt-4o-mini-tts" ? { instructions: voiceStyle } : {}) }),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -560,7 +594,7 @@ async function createVoiceDub(
   duration: number | null,
   voiceName?: string,
   speakerVoices: Record<string, string> = {},
-  ttsModel: "tts-1" | "tts-1-hd" = "tts-1",
+  ttsModel: string | undefined,
   preserveOriginalAudio = true,
   originalAudioVolume = 0.22,
   voiceStyle = "",
@@ -589,7 +623,7 @@ async function createVoiceDub(
       const speaker = segment.speakerId || "speaker_1";
       const voice = validVoice(speakerVoices[speaker] || (speaker === "speaker_2" ? "onyx" : fallbackVoice));
       const partPath = join(folder, `voice-${String(i).padStart(4, "0")}.mp3`);
-      await writeFile(partPath, await synthesizeSpeech(segment.translatedText.trim(), voice, ttsModel, voiceStyle));
+      await writeFile(partPath, await synthesizeSpeech(segment.translatedText.trim(), voice, normalizeTtsModel(ttsModel), voiceStyle));
       partPaths.push(partPath);
     }
     if (!partPaths.length) throw new Error("لا توجد مقاطع صوتية صالحة للدبلجة.");
